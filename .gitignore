@@ -27,3 +27,10 @@ tmp/
 # 本机/容器闭环沙箱（deploy/* 生成）
 sandbox/
 .local-env/
+
+# 前端构建信息文件
+*.tsbuildinfo
+
+# e2e 测试运行产物
+tests/e2e/test-results/
+tests/e2e/e2e-results.jsontests/e2e/node_modules
