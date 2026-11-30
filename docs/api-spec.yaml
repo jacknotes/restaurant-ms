@@ -1,13 +1,198 @@
 openapi: 3.0.3
 info:
-  title: React + Python 示例 API
-  version: 0.1.0
+  title: restaurant-ms API — 餐饮管理系统
+  version: 0.2.0
+  description: |
+    与 docs/architecture.md v0.1、docs/requirements.md v0.4 对齐。
+    约定：
+    - 金额字段一律以"分"为单位的整数（后缀 _cents）。
+    - 员工端鉴权 Authorization: Bearer <jwt>；顾客端 X-Session-Token。
+    - 写操作（POST/PUT 涉及资金或状态机的）要求 Idempotency-Key 头。
+    - 错误体统一 {"code","message","detail"}；409=状态冲突，422=参数错误。
+    - /callbacks/* 为外部平台回调入口，公开可访问但验签 + 幂等（NFR-10）。
 servers:
-  - url: http://localhost:8000
+  - url: http://127.0.0.1:18080
+    description: 发布到宿主机的后端（docker-compose.publish）
+tags:
+  - name: auth
+  - name: stores
+  - name: tables
+  - name: queue
+  - name: menu
+  - name: orders
+  - name: pickup
+  - name: kds
+  - name: payments
+  - name: shifts
+  - name: inventory
+  - name: purchase
+  - name: reports
+  - name: delivery
+  - name: finance
+  - name: callbacks
+  - name: system
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    sessionToken:
+      type: apiKey
+      in: header
+      name: X-Session-Token
+  parameters:
+    storeScope:
+      name: X-Store-Id
+      in: header
+      required: false
+      schema: { type: integer }
+      description: 仅总部角色可用，覆盖 token 中的门店上下文；其他角色传了也会被忽略/拒绝
+    idempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, maxLength: 64 }
+    page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    pageSize:
+      name: page_size
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, example: TABLE_NOT_IDLE }
+        message: { type: string }
+        detail: { type: object, additionalProperties: true }
+    Money:
+      type: integer
+      description: 金额，单位"分"（如 3800 = ¥38.00）
+      minimum: 0
+    OrderStatus:
+      type: string
+      enum: [pending_payment, placed, cooking, served, paid, canceled, refunded]
+      description: 状态机顺序见 FR-3-4；非法跳转返回 409
+    TableStatus:
+      type: string
+      enum: [idle, occupied, cleaning]
+    DineType:
+      type: string
+      enum: [dining, fastfood]
+    OrderSource:
+      type: string
+      enum: [dine, scan, fastfood, delivery]
+    PaymentChannel:
+      type: string
+      enum: [cash, wechat, alipay]
+    StoreBrief:
+      type: object
+      required: [id, name, dine_type]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        dine_type: { $ref: '#/components/schemas/DineType' }
+        fee_config:
+          type: object
+          additionalProperties: true
+          description: 固定费用配置（FR-4-5），如 {"table_fee_cents_per_guest":1000}
+    Table:
+      type: object
+      required: [id, name, capacity, status]
+      properties:
+        id: { type: integer }
+        name: { type: string, example: 散座A1 }
+        zone: { type: string }
+        capacity: { type: integer, minimum: 1 }
+        status: { $ref: '#/components/schemas/TableStatus' }
+    MenuItem:
+      type: object
+      required: [id, name, category_id, price_cents, status]
+      properties:
+        id: { type: integer }
+        category_id: { type: integer }
+        name: { type: string, example: 宫保鸡丁 }
+        price_cents: { $ref: '#/components/schemas/Money' }
+        image_url: { type: string }
+        status: { type: string, enum: [on, soldout, off] }
+        flavor_options: { type: array, items: { type: string } }
+        variants:
+          type: array
+          items:
+            type: object
+            required: [name, price_delta_cents]
+            properties:
+              name: { type: string, example: 大份 }
+              price_delta_cents: { $ref: '#/components/schemas/Money' }
+              is_required: { type: boolean }
+    OrderItemIn:
+      type: object
+      required: [menu_item_id, quantity]
+      properties:
+        menu_item_id: { type: integer }
+        variant_name: { type: string }
+        addon_names: { type: array, items: { type: string } }
+        flavor: { type: string }
+        combo_id: { type: integer, description: 套餐主项时填；子项由服务端展开（FR-2-5） }
+        main_choice_name: { type: string, description: 套餐主选 }
+        quantity: { type: integer, minimum: 1 }
+        note: { type: string }
+    OrderItemOut:
+      type: object
+      required: [id, name_snapshot, unit_price_cents_snapshot, quantity, line_amount_cents]
+      properties:
+        id: { type: integer }
+        name_snapshot: { type: string }
+        unit_price_cents_snapshot: { $ref: '#/components/schemas/Money' }
+        quantity: { type: integer }
+        line_amount_cents: { $ref: '#/components/schemas/Money' }
+        flavor: { type: string }
+        parent_item_id: { type: integer, nullable: true, description: 非空=套餐子行 }
+        status: { type: string, enum: [placed, cooking, served, canceled] }
+    Order:
+      type: object
+      required: [id, store_id, source, status, items, total_cents, created_at]
+      properties:
+        id: { type: integer }
+        store_id: { type: integer }
+        source: { $ref: '#/components/schemas/OrderSource' }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        table_id: { type: integer, nullable: true }
+        pickup_no: { type: integer, nullable: true, description: 快餐取餐号（FR-3-6） }
+        guest_count: { type: integer, nullable: true, description: 用于餐位费计算 }
+        items: { type: array, items: { $ref: '#/components/schemas/OrderItemOut' } }
+        discount_cents: { $ref: '#/components/schemas/Money' }
+        fee_cents: { $ref: '#/components/schemas/Money', description: 固定费用合计（餐位费/服务费/打包费） }
+        total_cents: { $ref: '#/components/schemas/Money' }
+        created_at: { type: string, format: date-time }
+    PaymentSplit:
+      type: object
+      required: [channel, amount_cents]
+      properties:
+        channel: { $ref: '#/components/schemas/PaymentChannel' }
+        amount_cents: { $ref: '#/components/schemas/Money' }
+    DailyReport:
+      type: object
+      required: [date, revenue_cents, order_count, avg_order_cents, by_channel]
+      properties:
+        date: { type: string, format: date }
+        revenue_cents: { $ref: '#/components/schemas/Money' }
+        order_count: { type: integer }
+        avg_order_cents: { $ref: '#/components/schemas/Money' }
+        by_channel:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/Money' }
+
 paths:
   /health:
     get:
-      summary: 健康检查
+      tags: [system]
+      summary: 健康检查（FR-7-5）
       responses:
         '200':
           description: 服务正常
@@ -15,28 +200,862 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [status]
                 properties:
-                  status:
-                    type: string
-                    example: ok
-  /api/v1/greeting:
-    get:
-      summary: 返回问候语
+                  status: { type: string, example: ok }
+
+  # ---------- 认证与员工 ----------
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      summary: 员工登录（FR-7-1）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password, store_id]
+              properties:
+                username: { type: string }
+                password: { type: string, format: password }
+                store_id: { type: integer }
       responses:
         '200':
-          description: 成功
+          description: 登录成功
           content:
             application/json:
               schema:
                 type: object
-                required: [message, time]
+                required: [token, role, store_id, expires_at]
                 properties:
-                  message:
-                    type: string
-                    example: Hello from Python backend
-                  time:
-                    type: string
-                    format: date-time
-                    example: 2026-11-20T08:00:00+00:00
-        '405':
-          description: 方法不允许
+                  token: { type: string }
+                  role: { type: string, enum: [owner, waiter, cashier, chef, purchaser, hq] }
+                  store_id: { type: integer }
+                  expires_at: { type: string, format: date-time }
+        '401': { description: 用户名或密码错误/账号停用, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/auth/users:
+    get:
+      tags: [auth]
+      summary: 员工列表（FR-7-3）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/page' }, { $ref: '#/components/parameters/pageSize' }]
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [auth]
+      summary: 创建员工（FR-7-3，店长权限）
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password, role]
+              properties:
+                username: { type: string }
+                password: { type: string, format: password, description: 传输后即 bcrypt 哈希存储 }
+                role: { type: string, enum: [waiter, cashier, chef, purchaser] }
+      responses:
+        '201': { description: 已创建 }
+        '403': { description: 非店长, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/auth/users/{user_id}:
+    patch:
+      tags: [auth]
+      summary: 修改/停用员工（FR-7-3）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: user_id, in: path, required: true, schema: { type: integer } }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled: { type: boolean, description: false=停用，停用后登录返回 401 }
+                role: { type: string }
+      responses:
+        '200': { description: OK }
+        '403': { description: 跨店操作被拒（FR-9-5） }
+
+  # ---------- 门店 ----------
+  /api/v1/stores:
+    get:
+      tags: [stores]
+      summary: 门店列表（FR-9-1，总部）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/StoreBrief' }
+    post:
+      tags: [stores]
+      summary: 创建门店（FR-9-1，总部）
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, dine_type]
+              properties:
+                name: { type: string }
+                dine_type: { $ref: '#/components/schemas/DineType' }
+                business_hours: { type: string, example: '10:00-22:00' }
+      responses:
+        '201': { description: 已创建, content: { application/json: { schema: { $ref: '#/components/schemas/StoreBrief' } } } }
+  /api/v1/stores/{store_id}/config:
+    patch:
+      tags: [stores]
+      summary: 门店配置（模式切换/营业时间/打印份数，FR-1-4）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: store_id, in: path, required: true, schema: { type: integer } }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                dine_type: { $ref: '#/components/schemas/DineType' }
+                fee_config: { type: object, additionalProperties: true }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/StoreBrief' } } } }
+        '403': { description: 非本店店长 }
+
+  # ---------- 桌台 ----------
+  /api/v1/tables:
+    get:
+      tags: [tables]
+      summary: 桌台列表（FR-1-1）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Table' }
+    post:
+      tags: [tables]
+      summary: 新建桌台（FR-1-1）
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, capacity]
+              properties:
+                name: { type: string, example: 散座A1 }
+                zone: { type: string }
+                capacity: { type: integer, minimum: 1, example: 4 }
+      responses:
+        '201': { description: 已创建, content: { application/json: { schema: { $ref: '#/components/schemas/Table' } } } }
+        '409': { description: 同名桌台已存在 }
+  /api/v1/tables/{table_id}:
+    patch:
+      tags: [tables]
+      summary: 修改桌台（FR-1-1）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: table_id, in: path, required: true, schema: { type: integer } }]
+      responses:
+        '200': { description: OK }
+    delete:
+      tags: [tables]
+      summary: 删除桌台（FR-1-1，在用桌台拒绝）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: table_id, in: path, required: true, schema: { type: integer } }]
+      responses:
+        '204': { description: 已删除 }
+        '409': { description: 桌台占用中，不可删除 }
+  /api/v1/tables/{table_id}/open:
+    post:
+      tags: [tables]
+      summary: 开台（FR-1-2）
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: table_id, in: path, required: true, schema: { type: integer } }
+        - { $ref: '#/components/parameters/idempotencyKey' }
+      responses:
+        '200': { description: 开台成功，状态=occupied, content: { application/json: { schema: { $ref: '#/components/schemas/Table' } } } }
+        '409': { description: 已占用；或门店为快餐模式（FR-1-4/FR-3-6） }
+  /api/v1/tables/{table_id}/clean:
+    post:
+      tags: [tables]
+      summary: 标记清理完成（FR-1-2，cleaning→idle）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: table_id, in: path, required: true, schema: { type: integer } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Table' } } } }
+        '409': { description: 非待清理状态（非法状态跳转被拒） }
+  /api/v1/tables/{table_id}/transfer:
+    post:
+      tags: [tables]
+      summary: 转台/并台（FR-1-5）
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: table_id, in: path, required: true, schema: { type: integer }, description: 源桌 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_table_id, mode]
+              properties:
+                target_table_id: { type: integer }
+                mode: { type: string, enum: [move, merge], description: move=转台 merge=并台（订单归并到目标桌） }
+      responses:
+        '200': { description: OK，KDS/服务员端桌号即时更新 }
+        '409': { description: 目标桌不可用 }
+  /api/v1/tables/{table_id}/qrcode:
+    get:
+      tags: [tables]
+      summary: 获取桌台点餐二维码内容（FR-3-2）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: table_id, in: path, required: true, schema: { type: integer } }]
+      responses:
+        '200':
+          description: 二维码 URL（含一次性会话签发地址）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  url: { type: string, example: 'https://.../m/scan?token=...' }
+
+  # ---------- 排队 ----------
+  /api/v1/queue/tickets:
+    post:
+      tags: [queue]
+      summary: 排队取号（FR-1-3）
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [guest_count]
+              properties:
+                guest_count: { type: integer, minimum: 1 }
+                name: { type: string, description: 取号人称呼，可选 }
+                phone: { type: string, description: 展示时脱敏（NFR-14） }
+      responses:
+        '201':
+          description: 已取号
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ticket_no: { type: integer, description: 门店内递增号牌 }
+                  ahead_count: { type: integer, description: 前方等待桌数 }
+        '409': { description: 快餐模式无排队队列 }
+  /api/v1/queue/tickets/{ticket_no}/call:
+    post:
+      tags: [queue]
+      summary: 叫号（FR-1-3）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: ticket_no, in: path, required: true, schema: { type: integer } }]
+      responses:
+        '200': { description: 状态=已入座 }
+        '409': { description: 已过号 }
+
+  # ---------- 菜单 ----------
+  /api/v1/menu/categories:
+    get:
+      tags: [menu]
+      summary: 分类列表
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [menu]
+      summary: 新建分类
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: 已创建 }
+  /api/v1/menu/items:
+    get:
+      tags: [menu]
+      summary: 菜品列表（FR-2-1；顾客端同路径经 session 鉴权）
+      security: [{ bearerAuth: [] }, { sessionToken: [] }]
+      parameters: [{ $ref: '#/components/parameters/page' }, { $ref: '#/components/parameters/pageSize' }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: { type: integer }
+                  items: { type: array, items: { $ref: '#/components/schemas/MenuItem' } }
+    post:
+      tags: [menu]
+      summary: 新建菜品（FR-2-1）
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, category_id, price_cents]
+              properties:
+                name: { type: string, example: 宫保鸡丁 }
+                category_id: { type: integer }
+                price_cents: { $ref: '#/components/schemas/Money' }
+                image_url: { type: string }
+                flavor_options: { type: array, items: { type: string } }
+                variants:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name: { type: string, example: 大份 }
+                      price_delta_cents: { $ref: '#/components/schemas/Money' }
+                      is_required: { type: boolean }
+      responses:
+        '201': { description: 已创建（同分类重名返回 409） }
+        '409': { description: 同分类重名 }
+        '422': { description: price_cents < 0 }
+    patch:
+      tags: [menu]
+      summary: 批量修改菜品状态（售罄/停售/恢复，FR-2-2）
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [item_ids, status]
+              properties:
+                item_ids: { type: array, items: { type: integer } }
+                status: { type: string, enum: [on, soldout, off] }
+      responses:
+        '200': { description: OK，点餐端立即可见（FR-2-2） }
+  /api/v1/menu/items/{item_id}/recipe:
+    put:
+      tags: [menu]
+      summary: 配置菜品 BOM（FR-2-4）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: item_id, in: path, required: true, schema: { type: integer } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lines]
+              properties:
+                lines:
+                  type: array
+                  items:
+                    type: object
+                    required: [material_id, qty_per_serving]
+                    properties:
+                      material_id: { type: integer }
+                      qty_per_serving: { type: number, example: 150, description: 与原料单位一致 }
+      responses:
+        '200': { description: OK }
+  /api/v1/menu/combos:
+    post:
+      tags: [menu]
+      summary: 新建套餐（FR-2-5）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: 已创建 }
+        '422': { description: 子项缺失/主选项未配置 }
+
+  # ---------- 订单 ----------
+  /api/v1/orders:
+    post:
+      tags: [orders]
+      summary: 创建订单（服务员代点 FR-3-1 / 扫码 FR-3-2 / 快餐 FR-3-6）
+      security: [{ bearerAuth: [] }, { sessionToken: [] }]
+      parameters: [{ $ref: '#/components/parameters/idempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source, items]
+              properties:
+                source: { $ref: '#/components/schemas/OrderSource' }
+                table_id: { type: integer, description: source=dine/scan 时必填 }
+                guest_count: { type: integer }
+                items: { type: array, items: { $ref: '#/components/schemas/OrderItemIn' } }
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '409': { description: 桌台空闲/已结账；或快餐模式未支付先建堂食单 }
+        '422': { description: 菜品售罄/规格缺失（FR-2-2/2-3） }
+  /api/v1/orders/{order_id}/items:
+    post:
+      tags: [orders]
+      summary: 加菜（FR-3-1，金额实时更新）
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: order_id, in: path, required: true, schema: { type: integer } }
+        - { $ref: '#/components/parameters/idempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items: { type: array, items: { $ref: '#/components/schemas/OrderItemIn' } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '409': { description: 订单已结账/已取消 }
+  /api/v1/orders/{order_id}/items/{item_id}/cancel:
+    post:
+      tags: [orders]
+      summary: 退菜（FR-3-3）
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: order_id, in: path, required: true, schema: { type: integer } }
+        - { name: item_id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: 出品前退菜成功，金额扣减 }
+        '403': { description: 已出品退菜且操作者非店长 }
+  /api/v1/orders/{order_id}/status:
+    post:
+      tags: [orders]
+      summary: 订单状态流转（FR-3-4，服务端白名单校验）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: order_id, in: path, required: true, schema: { type: integer } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to_status]
+              properties:
+                to_status: { $ref: '#/components/schemas/OrderStatus' }
+      responses:
+        '200': { description: OK，order_status_log 记录操作人/时间/前后值 }
+        '409': { description: 非法状态跳转 }
+  /api/v1/orders/{order_id}:
+    get:
+      tags: [orders]
+      summary: 订单详情
+      security: [{ bearerAuth: [] }, { sessionToken: [] }]
+      parameters: [{ name: order_id, in: path, required: true, schema: { type: integer } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+
+  # ---------- 快餐取餐 ----------
+  /api/v1/pickup/orders:
+    post:
+      tags: [pickup]
+      summary: 快餐下单（先付后做，FR-3-6）
+      security: [{ sessionToken: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/idempotencyKey' }]
+      responses:
+        '201': { description: 支付成功后返回取餐号 pickup_no }
+        '409': { description: 门店非快餐模式 }
+  /api/v1/pickup/{pickup_no}/call:
+    post:
+      tags: [pickup]
+      summary: 出餐叫号（FR-3-6/FR-7-7）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: pickup_no, in: path, required: true, schema: { type: integer } }]
+      responses:
+        '200': { description: OK }
+
+  # ---------- KDS ----------
+  /api/v1/kds/orders:
+    get:
+      tags: [kds]
+      summary: 待制作/制作中订单列表（FR-3-5，按下单时间/取餐号排序）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: 前端 3s 轮询（NFR-2）
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    order_id: { type: integer }
+                    seq_label: { type: string, description: 桌号或取餐号 }
+                    placed_at: { type: string, format: date-time }
+                    items: { type: array, items: { $ref: '#/components/schemas/OrderItemOut' } }
+  /api/v1/kds/items/{item_id}/status:
+    post:
+      tags: [kds]
+      summary: 更新菜品制作状态（FR-3-5）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: item_id, in: path, required: true, schema: { type: integer } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [cooking, served] }
+      responses:
+        '200': { description: OK，同步到服务员端（≤5s） }
+
+  # ---------- 支付 ----------
+  /api/v1/payments/checkout:
+    post:
+      tags: [payments]
+      summary: 结账（FR-4-1，支持组合支付）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/idempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [order_id, splits]
+              properties:
+                order_id: { type: integer }
+                splits:
+                  type: array
+                  minItems: 1
+                  items: { $ref: '#/components/schemas/PaymentSplit' }
+                discount_cents: { $ref: '#/components/schemas/Money', description: 整单折/抹零（FR-4-2，收银员及以上） }
+      responses:
+        '200':
+          description: 结账成功，订单=paid，桌台进入待清理
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  order_id: { type: integer }
+                  paid_cents: { $ref: '#/components/schemas/Money' }
+                  receipt_no: { type: string }
+        '409': { description: splits 之和 ≠ 应收；或订单非可结账状态 }
+        '403': { description: 无收银权限 }
+  /api/v1/payments/{order_id}/refund:
+    post:
+      tags: [payments]
+      summary: 整单退款（FR-4-3，店长权限，24h 内）
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: order_id, in: path, required: true, schema: { type: integer } }
+        - { $ref: '#/components/parameters/idempotencyKey' }
+      responses:
+        '200': { description: 已退款，库存回冲 }
+        '403': { description: 非店长 }
+        '409': { description: 超 24h 或已退款 }
+
+  # ---------- 交接班/日结 ----------
+  /api/v1/shifts:
+    post:
+      tags: [shifts]
+      summary: 交接班结算（FR-4-4）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: 班次收款汇总（按支付方式分列）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  shift_no: { type: integer }
+                  totals: { type: object, additionalProperties: { $ref: '#/components/schemas/Money' } }
+  /api/v1/shifts/daily-close:
+    post:
+      tags: [shifts]
+      summary: 日结（FR-4-4，完成后当日账务锁定）
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: date
+        - in: query
+      responses:
+        '200': { description: 日结单生成，与逐笔流水求和一致（NFR-11） }
+        '409': { description: 当日已日结（已锁定） }
+  /api/v1/shifts/daily-close/reopen:
+    post:
+      tags: [shifts]
+      summary: 反日结（FR-4-4 锁账后的唯一补救路径，留痕）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: 解锁成功，审计日志记录 }
+
+  # ---------- 库存/采购 ----------
+  /api/v1/inventory/materials:
+    get:
+      tags: [inventory]
+      summary: 原料列表（FR-5-1）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [inventory]
+      summary: 新建原料（FR-5-1）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: 已创建 }
+  /api/v1/inventory/movements:
+    get:
+      tags: [inventory]
+      summary: 库存流水（FR-5-3）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/page' }, { $ref: '#/components/parameters/pageSize' }]
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [inventory]
+      summary: 入库/盘点/手工调整（FR-5-3）
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [material_id, delta, reason]
+              properties:
+                material_id: { type: integer }
+                delta: { type: number, description: 正=入，负=出 }
+                reason: { type: string, enum: [purchase, stocktake, adjust] }
+                note: { type: string }
+      responses:
+        '201': { description: 流水已记录（时间/原料/变动量/原因/操作人） }
+  /api/v1/suppliers:
+    get:
+      tags: [purchase]
+      summary: 供应商列表（FR-5-4 P2）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+  /api/v1/purchase/orders:
+    post:
+      tags: [purchase]
+      summary: 创建采购单（FR-5-4 P2）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: 已创建 }
+    post:
+      tags: [purchase]
+      summary: 采购入库确认（FR-5-4 P2，库存增加）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK，生成 purchase 流水 }
+
+  # ---------- 报表 ----------
+  /api/v1/reports/daily:
+    get:
+      tags: [reports]
+      summary: 营业日报（FR-6-1）
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: date, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        '200':
+          description: 已取消/已退款订单不计入营业额
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DailyReport' }
+  /api/v1/reports/item-ranking:
+    get:
+      tags: [reports]
+      summary: 菜品销量排行（FR-6-2）
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: metric, in: query, schema: { type: string, enum: [qty, amount], default: qty } }
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: top_n, in: query, schema: { type: integer, default: 10 } }
+      responses:
+        '200': { description: OK }
+  /api/v1/reports/turnover:
+    get:
+      tags: [reports]
+      summary: 分时段客流与桌台周转率（FR-6-3 P2）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: date, in: query, required: true, schema: { type: string, format: date } }]
+      responses:
+        '200': { description: 周转率 = 当日开台数 / 桌台数 }
+
+  # ---------- 外卖 ----------
+  /api/v1/delivery/mappings:
+    get:
+      tags: [delivery]
+      summary: 平台商品映射列表（FR-8-2/8-5）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+    put:
+      tags: [delivery]
+      summary: 配置平台商品/规格映射（FR-8-2/8-5）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+  /api/v1/delivery/orders:
+    get:
+      tags: [delivery]
+      summary: 外卖订单列表（含待人工确认队列，FR-8-4）
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [auto, manual_review, rejected, ready, refunded] } }
+      responses:
+        '200': { description: OK }
+  /api/v1/delivery/orders/{platform_order_no}/repush:
+    post:
+      tags: [delivery]
+      summary: 手动重传状态回传（FR-8-3，3 次重试失败后）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ name: platform_order_no, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: 已加入重试队列 }
+  /api/v1/delivery/config:
+    patch:
+      tags: [delivery]
+      summary: 自动/人工接单开关（FR-8-2）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+
+  # ---------- 财务 ----------
+  /api/v1/finance/accounts:
+    get:
+      tags: [finance]
+      summary: 收款账户列表（FR-10-1）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [finance]
+      summary: 配置收款账户（FR-10-1，沙箱凭证）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: 已创建 }
+  /api/v1/finance/reconciliation:
+    get:
+      tags: [finance]
+      summary: 对账单（日/月，FR-10-2）
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: date, in: query, schema: { type: string, format: date } }
+        - { name: month, in: query, schema: { type: string, example: '2026-11' } }
+      responses:
+        '200': { description: 与日结金额一致（NFR-11），含退款冲减行 }
+  /api/v1/finance/export:
+    get:
+      tags: [finance]
+      summary: 财务导出（FR-10-3 P2，CSV/Excel）
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, format: date } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date } }
+        - { name: format, in: query, schema: { type: string, enum: [csv, xlsx], default: csv } }
+      responses:
+        '200': { description: 文件流，金额单位为元（两位小数） }
+  /api/v1/finance/invoices:
+    post:
+      tags: [finance]
+      summary: 发票登记（FR-10-4 P2）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: 已登记 }
+    get:
+      tags: [finance]
+      summary: 发票登记查询（FR-10-4 P2）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+
+  # ---------- 外部回调（公开，验签+幂等） ----------
+  /callbacks/payment:
+    post:
+      tags: [callbacks]
+      summary: 支付结果回调（FR-4-6 掉单补偿锚点）
+      parameters: [{ $ref: '#/components/parameters/idempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel_txn_no, amount_cents, status, signature, timestamp]
+              properties:
+                channel_txn_no: { type: string }
+                order_id: { type: integer }
+                amount_cents: { $ref: '#/components/schemas/Money' }
+                status: { type: string, enum: [success, failure] }
+                signature: { type: string, description: HMAC-SHA256 }
+                timestamp: { type: integer, description: unix 秒，窗口 5min }
+      responses:
+        '200': { description: 已受理（幂等：重复回调返回相同结果） }
+        '401': { description: 验签失败/超时窗口 }
+  /callbacks/delivery/{platform}:
+    post:
+      tags: [callbacks]
+      summary: 外卖平台回调（新单/取消/退款，FR-8-1/8-4）
+      parameters:
+        - { name: platform, in: path, required: true, schema: { type: string, enum: [mock, meituan, eleme] } }
+      responses:
+        '200': { description: 已受理；重复回调幂等（同一平台单号只建一单） }
+        '401': { description: 验签失败 }
+
+  # ---------- 系统 ----------
+  /api/v1/audit:
+    get:
+      tags: [system]
+      summary: 审计日志查询（FR-7-4）
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/page' }, { $ref: '#/components/parameters/pageSize' }]
+      responses:
+        '200': { description: OK，含操作人/时间/前后值 }
+  /api/v1/setup:
+    get:
+      tags: [system]
+      summary: 开业引导进度（FR-7-8）
+      responses:
+        '200': { description: 各步骤完成状态 }
+    post:
+      tags: [system]
+      summary: 开业引导提交（FR-7-8，幂等）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [store, admin_user]
+              properties:
+                store:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    dine_type: { $ref: '#/components/schemas/DineType' }
+                admin_user:
+                  type: object
+                  properties:
+                    username: { type: string }
+                    password: { type: string, format: password }
+                tables: { type: array, items: { type: object } }
+                menu: { type: array, items: { type: object } }
+      responses:
+        '200': { description: 完成；重复执行不产生重复数据（幂等） }
+        '409': { description: 已初始化过（可查询进度确认） }
