@@ -1,6 +1,9 @@
 # 架构设计 — 餐饮管理系统（restaurant-ms）
 
-> 版本：v0.1　日期：2026-11-30　状态：待评审
+> 版本：v0.2　日期：2026-11-30　状态：待评审
+> 变更记录：
+> - v0.1：初始架构设计。
+> - v0.2：评审确认——对外依赖策略固化为"Provider 接口先行，全部 Mock 验收"（新增 §10）；分支策略修正（文档提交位于 develop）。
 > 上游文档：[requirements.md](./requirements.md) v0.4（需求条目编号 FR-x/NFR-x 在本文中直接引用）
 > 接口契约：[api-spec.yaml](./api-spec.yaml)
 
@@ -223,12 +226,21 @@ postgres:
 | `deploy/docker-compose.yml` | 新增 postgres 服务（上述） |
 | `scripts/*` 五入口 | **契约不变**；`test.sh` 阈值内测覆盖新模块 |
 
-## 10. 风险与开放问题（进入拆解前需拍板）
+## 10. 对外依赖策略：Provider 接口先行，全部 Mock 验收（已确认）
+
+| # | 策略 | 说明 |
+|---|---|---|
+| P-1 | **接口先行**：`providers/payment_base.py` / `delivery_base.py` 定义抽象接口（prepay/query/refund/close、ack_order/confirm_ready/cancel），业务层只依赖接口 | FR-8 / FR-4 |
+| P-2 | **Mock 验收**：`payment_mock.py` / `delivery_mock.py` 可注入四类场景——正常回调、重复回调、验签失败、回传超时（需求 §8） | 全部 P0/P1 外部依赖用例以 Mock 通过即为门禁绿灯 |
+| P-3 | **真实平台延后**：美团/饿了么/微信支付真实实现放 `providers/real/` 独立 optional 依赖组（requirements-real.txt），隔离环境与 CI **不安装**，不做验收承诺 | C-1 / R-4；接入顺序待需求 §7「外卖先接哪家」确认后排期 |
+| P-4 | **切换零改动**：真实平台实现必须满足接口契约 + 同一套回调测试用例，切换时只改 `config.py` 的 provider 选择，service 层不动 | D-8 |
+
+## 11. 风险与开放问题（进入拆解前需拍板）
 
 | # | 风险/问题 | 建议 |
 |---|---|---|
 | R-1 | P0 闭包含掉单补偿/幂等/并发控制，M1 工作量比"纯 CRUD"大 20~25% | 拆解时把 D-4/5/6 作为 M1 独立任务先行落地，勿混入业务任务 |
 | R-2 | KDS 轮询 3s 对 PG 的开销（每店每厨 1~2 客户端，可接受） | 若压测超 NFR-1，再升级 SSE，接口形态已兼容 |
-| R-3 | 外卖先接哪家平台未定（需求 §7 待确认） | 不阻塞：Provider 接口先行，Mock 验收；真实平台实现放 M3 后半 |
+| R-3 | 外卖先接哪家平台未定（需求 §7 待确认） | 已定策略（§10）：Provider 接口先行，Mock 验收；真实平台实现放 M3 后半 |
 | R-4 | 美团/饿了么真实 SDK 依赖可能在隔离环境难安装 | provider 真实实现放独立 optional 依赖组，Mock 验收不依赖它 |
 | R-5 | 双业态 409 语义（桌台接口在快餐模式）需测试断言一致 | e2e 用例集中放 `tests/e2e/mode_switch.spec.ts` |
