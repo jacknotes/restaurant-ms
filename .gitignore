@@ -33,4 +33,5 @@ sandbox/
 
 # e2e 测试运行产物
 tests/e2e/test-results/
-tests/e2e/e2e-results.jsontests/e2e/node_modules
+tests/e2e/e2e-results.json
+tests/e2e/node_modules
