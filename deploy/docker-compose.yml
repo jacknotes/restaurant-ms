@@ -24,7 +24,8 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.32.0.0/24
+        # 172.32.0.0/24 与本机其他沙箱项目冲突（invalid pool request），改用 172.33
+        - subnet: 172.33.0.0/24
 
 services:
   backend:

@@ -16,8 +16,8 @@
 |---|---|---|---|---|
 | 0 需求澄清 | PM | 通过 | — | requirements.md v0.4（双业态/外卖/多门店/财务纳入，会员储值与 HR 移出） |
 | 1 架构设计 | 架构师 | 通过 | — | architecture.md v0.2 + api-spec.yaml v0.2（51 路径）；Provider 接口先行/Mock 验收已确认 |
-| 2 任务拆解 | 编排器 | 进行中 | — | task-breakdown-m1.md v0.1（M1 堂食闭环，11 任务） |
-| 3 并行编码 | 前后端 | 待办 | lint/build/test | 入口 T-1.0 → T-1.2，见 docs/task-breakdown-m1.md |
+| 2 任务拆解 | 编排器 | 通过 | — | task-breakdown-m1.md v0.1（M1 堂食闭环，11 任务） |
+| 3 并行编码 | 前后端 | 进行中 | lint/build/test | 环境就绪检查通过（见下），基线全绿，可从 T-1.0 开工 |
 | 4 代码评审 | 评审 | 待办 | 0 Critical/High | |
 | 5 集成测试 | 测试 QA | 待办 | 用例 100% | |
 | 6 安全测试 | 安全红队 | 待办 | 0 Critical/High | |
@@ -30,13 +30,22 @@
 
 ## 门禁结果明细
 
+> 基线验证时间：2026-11-30 23:25，在 gates / test-runner 容器内执行（与 CI 同口径）。
+
 | 门禁 | 命令 | 退出码 | 结论 |
 |---|---|---|---|
-| 编码-静态检查 | `scripts/lint.sh` | — | — |
-| 编码-构建 | `scripts/build.sh` | — | — |
-| 编码-单元测试 | `scripts/test.sh` | — | — |
-| 验收-e2e | `scripts/e2e.sh` | — | — |
-| 部署-健康检查 | `scripts/health.sh` | — | — |
+| 编码-静态检查 | `scripts/lint.sh`（gates 容器内） | 0 | 通过（前端 ESLint + 后端 ruff） |
+| 编码-构建 | `scripts/build.sh`（gates 容器内） | 0 | 通过（前端 tsc+vite + 后端 compileall） |
+| 编码-单元测试 | `scripts/test.sh`（gates 容器内） | 0 | 通过（前端 Vitest 80% + 后端 pytest 3 passed） |
+| 验收-e2e | Playwright（test-runner 容器内，目标 http://frontend） | 0 | 通过（4 passed：greeting×2 + health×2） |
+| 部署-健康检查 | `scripts/health.sh`（HEALTH_HOST=backend） | 0 | 通过（backend healthy） |
+
+## 环境记录
+
+- 沙箱：`react-python-sandbox`（backend / frontend / gates / test-runner 全部 healthy）
+- 网络子网由 172.32.0.0/24 改为 **172.33.0.0/24**：与本机另一项目 ticket-system-sandbox 冲突（invalid pool request）
+- e2e 运行方式：`test-runner` 容器内 `npx playwright test`（gates 容器无 Playwright，属预期分工）
+- health 在容器网络内需 `HEALTH_HOST=backend`（gates 容器内 localhost 不是后端）
 
 ## 失败与退回记录
 
@@ -50,4 +59,5 @@
 
 ## 下一步动作
 
-- [ ] 用户确认 task-breakdown-m1.md 后进入阶段 3（按 T-1.0 起步）
+- [x] 环境就绪检查（2026-11-30 23:25 通过）
+- [ ] T-1.0 部署底座：compose 增 postgres 16 服务 + alembic 迁移入口 + health.sh 增加 PG 检查
